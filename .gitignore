@@ -71,3 +71,7 @@ claudedocs
 
 __pycache__/
 *.pyc
+
+# fork: local planning / brainstorming docs
+docs/plans/
+docs/superpowers/
