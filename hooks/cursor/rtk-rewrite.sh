@@ -3,7 +3,7 @@
 # RTK Cursor Agent hook — rewrites shell commands to use rtk for token savings.
 # Works with both Cursor editor and cursor-cli (they share ~/.cursor/hooks.json).
 # Cursor preToolUse hook format: receives JSON on stdin, returns JSON on stdout.
-# Requires: rtk >= 0.23.0, jq
+# Requires: rtk >= 0.25.0, jq
 #
 # This is a thin delegating hook: all rewrite logic lives in `rtk rewrite`,
 # which is the single source of truth (src/discover/registry.rs).
@@ -19,13 +19,13 @@ if ! command -v rtk &>/dev/null; then
   exit 0
 fi
 
-# Version guard: rtk rewrite was added in 0.23.0.
+# Version guard: rtk rewrite was added in 0.25.0.
 RTK_VERSION=$(rtk --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
 if [ -n "$RTK_VERSION" ]; then
   MAJOR=$(echo "$RTK_VERSION" | cut -d. -f1)
   MINOR=$(echo "$RTK_VERSION" | cut -d. -f2)
-  if [ "$MAJOR" -eq 0 ] && [ "$MINOR" -lt 23 ]; then
-    echo "[rtk] WARNING: rtk $RTK_VERSION is too old (need >= 0.23.0). Upgrade: cargo install rtk" >&2
+  if [ "$MAJOR" -eq 0 ] && [ "$MINOR" -lt 25 ]; then
+    echo "[rtk] WARNING: rtk $RTK_VERSION is too old (need >= 0.25.0). Upgrade: cargo install rtk" >&2
     exit 0
   fi
 fi
@@ -39,16 +39,33 @@ if [ -z "$CMD" ]; then
 fi
 
 # Delegate all rewrite logic to the Rust binary.
-# rtk rewrite exits 1 when there's no rewrite — hook passes through silently.
-REWRITTEN=$(rtk rewrite "$CMD" 2>/dev/null) || { echo '{}'; exit 0; }
-
-# No change — nothing to do.
-if [ "$CMD" = "$REWRITTEN" ]; then
+# Exit codes: 0 = allow rewrite, 1 = no rewrite (passthrough),
+#             2 = deny, 3 = ask.
+# Scrub RTK_REWRITE_HOST: that channel relaxes RTK's approval gate, and this
+# hook turns exit 0 into an explicit allow, so an inherited value (a shell rc,
+# .envrc, or CI env) must not reach it. Only the delegate that sets it may
+# rely on it.
+REWRITTEN=$(env -u RTK_REWRITE_HOST rtk rewrite -- "$CMD" 2>/dev/null)
+RC=$?
+if [ "$RC" -ne 0 ] && [ "$RC" -ne 3 ]; then
   echo '{}'
   exit 0
 fi
 
-jq -n --arg cmd "$REWRITTEN" '{
-  "permission": "allow",
+# No change — nothing to do.
+if [ -z "$REWRITTEN" ] || [ "$CMD" = "$REWRITTEN" ]; then
+  echo '{}'
+  exit 0
+fi
+
+# RC 3 = ask (not enforced by Cursor yet, but future-proof).
+PERMISSION="allow"
+if [ "$RC" -eq 3 ]; then
+  PERMISSION="ask"
+fi
+
+jq -n --arg cmd "$REWRITTEN" --arg perm "$PERMISSION" '{
+  "continue": true,
+  "permission": $perm,
   "updated_input": { "command": $cmd }
 }'

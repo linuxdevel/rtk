@@ -10,31 +10,33 @@ Trigger: pull_request to develop or master
                           └────────┬─────────┘
                                    │
                           ┌────────▼─────────┐
-                          │       fmt         │
+                          │    fmt --all     │
                           └────────┬─────────┘
                                    │
-                          ┌────────▼─────────┐
-                          │     clippy        │
-                          └──┬───┬───┬───┬───┘
-                             │   │   │   │
-              ┌──────────────┘   │   │   └──────────────┐
-              │          ┌───────┘   └───────┐          │
-              ▼          ▼                   ▼          ▼
-     ┌──────────────┐ ┌──────────────┐ ┌───────────┐ ┌──────────┐
-     │ test         │ │Security Scan │ │ benchmark │ │ validate │
-     │ ubuntu       │ │ cargo audit  │ │ >=80%     │ │ ai agent │
-     │ windows      │ │ (advisory)   │ │ savings   │ │ doc      │
-     │ macos        │ │              │ │           │ │          │
-     └──────┬───────┘ └──────┬───────┘ └─────┬─────┘ └────┬─────┘
-            │                │               │             │
-            └────────────────┴───────┬───────┴─────────────┘
-                                     │
-                          ┌──────────▼─────────┐
-                          │  All must pass     │
-                          │  to merge          │
-                          └────────────────────┘
+                       ┌───────────▼──────────┐
+                       │ clippy --all-targets │
+                       └───┬───┬───┬───┬───┬──┘
+                           │   │   │   │   │
+           ┌───────────────┘   │   │   │   └────────────────┐
+           │       ┌───────────┘   │   └───────────┐        │
+           ▼       ▼              ▼               ▼        ▼
+     ┌──────────┐ ┌──────────┐ ┌───────────┐ ┌─────────┐ ┌──────────┐
+     │ test     │ │ security │ │ semgrep   │ │benchmark│ │ doc      │
+     │ ubuntu   │ │ cargo    │ │ AST-aware │ │ no empty│ │ review   │
+     │ windows  │ │ audit    │ │ diff-only │ │ or grown│ │ ai agent │
+     │ macos    │ │ patterns │ │           │ │ output  │ │          │
+     └────┬─────┘ └────┬─────┘ └─────┬─────┘ └────┬────┘ └────┬─────┘
+          │            │             │             │            │
+          └────────────┴─────────┬───┴─────────────┴────────────┘
+                                 │
+                      ┌──────────▼─────────┐
+                      │  All must pass     │
+                      │  to merge          │
+                      └────────────────────┘
 
+     + release (build, after clippy: must also pass to merge)
      + DCO check (independent, develop PRs only)
+     + Dependabot (weekly: Cargo deps + GitHub Actions)
 ```
 
 ## Merge to develop — pre-release (cd.yml)

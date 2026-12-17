@@ -3,12 +3,18 @@
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::Deserialize;
+use std::borrow::Cow;
+use std::path::Path;
+use std::sync::LazyLock;
 
+use crate::core::arg_tokenizer;
+use crate::core::stream::exec_capture;
 use crate::core::tracking;
 use crate::core::utils::{package_manager_exec, strip_ansi};
 use crate::parser::{
-    emit_degradation_warning, emit_passthrough_warning, extract_json_object, truncate_passthrough,
     FormatMode, OutputParser, ParseResult, TestFailure, TestResult, TokenFormatter,
+    emit_degradation_warning, emit_passthrough_warning, extract_json_object, truncate_output,
+    truncate_passthrough,
 };
 
 /// Vitest JSON output structures (tool-specific format)
@@ -24,15 +30,15 @@ struct VitestJsonOutput {
     num_failed_tests: usize,
     #[serde(rename = "numPendingTests", default)]
     num_pending_tests: usize,
-    #[serde(rename = "startTime")]
-    start_time: Option<u64>,
-    #[serde(rename = "endTime")]
-    end_time: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
 struct VitestTestFile {
     name: String,
+    #[serde(default)]
+    status: serde_json::Value,
+    #[serde(default)]
+    message: serde_json::Value,
     #[serde(rename = "assertionResults")]
     assertion_results: Vec<VitestTest>,
 }
@@ -66,17 +72,13 @@ impl OutputParser for VitestParser {
         match json_result {
             Ok(json) => {
                 let failures = extract_failures_from_json(&json);
-                let duration_ms = match (json.start_time, json.end_time) {
-                    (Some(start), Some(end)) => Some(end.saturating_sub(start)),
-                    _ => None,
-                };
 
                 let result = TestResult {
                     total: json.num_total_tests,
                     passed: json.num_passed_tests,
                     failed: json.num_failed_tests,
                     skipped: json.num_pending_tests,
-                    duration_ms,
+                    duration_ms: None,
                     failures,
                 };
 
@@ -103,9 +105,15 @@ fn extract_failures_from_json(json: &VitestJsonOutput) -> Vec<TestFailure> {
     let mut failures = Vec::new();
 
     for file in &json.test_results {
+        let reported = failures.len();
         for test in &file.assertion_results {
             if test.status == "failed" {
-                let error_message = test.failure_messages.join("\n");
+                let error_message = test
+                    .failure_messages
+                    .iter()
+                    .map(|message| without_dependency_frames(message))
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 failures.push(TestFailure {
                     test_name: test.full_name.clone(),
                     file_path: file.name.clone(),
@@ -114,24 +122,58 @@ fn extract_failures_from_json(json: &VitestJsonOutput) -> Vec<TestFailure> {
                 });
             }
         }
+        let file_error = file.message.as_str().filter(|m| !m.trim().is_empty());
+        if let Some(message) = file_error
+            && failures.len() == reported
+            && file.status.as_str() == Some("failed")
+        {
+            failures.push(TestFailure {
+                test_name: file.name.clone(),
+                file_path: file.name.clone(),
+                error_message: without_dependency_frames(message),
+                stack_trace: None,
+            });
+        }
     }
 
     failures
 }
 
+fn without_dependency_frames(message: &str) -> String {
+    let is_frame =
+        |line: &str| line.starts_with(char::is_whitespace) && line.trim_start().starts_with("at ");
+    let from_dependency = |line: &str| {
+        line.contains("node_modules")
+            || line.contains("node:internal")
+            || line.trim_end().ends_with("(<anonymous>)")
+    };
+    if !message
+        .lines()
+        .any(|line| is_frame(line) && from_dependency(line))
+    {
+        return message.to_string();
+    }
+    let mut keep_one_dependency_frame = !message
+        .lines()
+        .any(|line| is_frame(line) && !from_dependency(line));
+    message
+        .lines()
+        .filter(|line| {
+            if !(is_frame(line) && from_dependency(line)) {
+                return true;
+            }
+            std::mem::take(&mut keep_one_dependency_frame)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Tier 2: Extract test statistics using regex (degraded mode)
 fn extract_stats_regex(output: &str) -> Option<TestResult> {
-    lazy_static::lazy_static! {
-        static ref TEST_FILES_RE: Regex = Regex::new(
-            r"Test Files\s+(?:(\d+)\s+failed\s+\|\s+)?(\d+)\s+passed"
-        ).unwrap();
-        static ref TESTS_RE: Regex = Regex::new(
-            r"Tests\s+(?:(\d+)\s+failed\s+\|\s+)?(\d+)\s+passed"
-        ).unwrap();
-        static ref DURATION_RE: Regex = Regex::new(
-            r"Duration\s+([\d.]+)(ms|s)"
-        ).unwrap();
-    }
+    static TESTS_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"Tests\s+(?:(\d+)\s+failed\s+\|\s+)?(\d+)\s+passed").unwrap());
+    static DURATION_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"Duration\s+([\d.]+)(ms|s)").unwrap());
 
     let clean_output = strip_ansi(output);
 
@@ -210,76 +252,398 @@ fn extract_failures_regex(output: &str) -> Vec<TestFailure> {
     failures
 }
 
-#[derive(Debug, Clone)]
-pub enum VitestCommand {
-    Run,
+pub fn run_vitest(args: &[String], verbose: u8) -> Result<i32> {
+    run_framework_test(vitest_invocation(args), verbose)
 }
 
-pub fn run(cmd: VitestCommand, args: &[String], verbose: u8) -> Result<i32> {
-    match cmd {
-        VitestCommand::Run => run_vitest(args, verbose),
+pub fn run_jest(args: &[String], verbose: u8) -> Result<i32> {
+    run_framework_test(jest_invocation(args), verbose)
+}
+
+/// What `rtk vitest` or `rtk jest` spawns: the tool, the arguments it gets,
+/// and whether the user's own reporter output is shown instead of parsed.
+struct TestInvocation {
+    framework: &'static str,
+    args: Vec<String>,
+    passthrough: bool,
+}
+
+fn vitest_invocation(args: &[String]) -> TestInvocation {
+    let passthrough = has_explicit_vitest_reporter(args);
+    let mut effective = vec!["run".to_string()];
+
+    if !passthrough {
+        effective.push("--reporter=json".to_string());
     }
-}
-
-fn run_vitest(args: &[String], verbose: u8) -> Result<i32> {
-    let timer = tracking::TimedExecution::start();
-
-    let mut cmd = package_manager_exec("vitest");
-    cmd.arg("run"); // Force non-watch mode
-
-    // Add JSON reporter for structured output
-    cmd.arg("--reporter=json");
 
     for arg in args {
-        cmd.arg(arg);
+        if should_skip_vitest_arg(arg) {
+            continue;
+        }
+        effective.push(arg.clone());
     }
 
-    let output = cmd.output().context("Failed to run vitest")?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    TestInvocation {
+        framework: "vitest",
+        args: effective,
+        passthrough,
+    }
+}
+
+fn jest_invocation(args: &[String]) -> TestInvocation {
+    // jest has no `run` subcommand and would read a leading `run` as a path
+    // pattern; rtk drops it by the same convention as the `jest run` rewrite
+    // rule. A later `run` is forwarded: a flag value (`-t run`) or a pattern.
+    let args = match args.split_first() {
+        Some((first, rest)) if first == "run" => rest,
+        _ => args,
+    };
+    let mut effective = vec![
+        // Force non-watch mode
+        "--no-watch".to_string(),
+        // Enable JSON structured output
+        "--json".to_string(),
+    ];
+    effective.extend(
+        args.iter()
+            .filter(|arg| !should_skip_jest_arg(arg))
+            .cloned(),
+    );
+    TestInvocation {
+        framework: "jest",
+        args: effective,
+        passthrough: false,
+    }
+}
+
+fn should_skip_jest_arg(arg: &str) -> bool {
+    arg.starts_with("--json") || arg.starts_with("--reporter") || arg.starts_with("--watch")
+}
+
+fn run_framework_test(invocation: TestInvocation, verbose: u8) -> Result<i32> {
+    let timer = tracking::TimedExecution::start();
+    let framework = invocation.framework;
+    let mut cmd = package_manager_exec(framework);
+    cmd.args(&invocation.args);
+
+    let result = exec_capture(&mut cmd).context(format!("Failed to run {}", framework))?;
+    let (stdout, report) = if invocation.passthrough {
+        (Cow::Borrowed(result.stdout.as_str()), None)
+    } else {
+        report_named_in(&result.stdout)
+    };
+    let raw = raw_output(&stdout, &result.stderr, report.as_deref());
+
+    let mut filtered = format_test_output(
+        framework,
+        report.as_deref(),
+        &stdout,
+        &raw,
+        invocation.passthrough,
+        verbose,
+    );
+    if !invocation.passthrough
+        && !filtered.is_parse_failure
+        && let Some(coverage) = coverage_report(&stdout, &result.stderr)
+    {
+        filtered.text = format!("{}\n\n{}", filtered.text.trim_end(), coverage);
+    }
+    let tee_label = format!("{}_run", framework);
+
+    let rendered = render_test_output(&filtered, &raw, &tee_label, result.exit_code);
+    let shown = crate::core::runner::emit_guarded(&rendered, None, &raw);
+
+    let cmd_label = format!("{} run", framework);
+    if filtered.is_parse_failure {
+        // Genuine Tier-3 parse failure — not token savings — record it as
+        // such instead of feeding it into the savings timer.
+        tracking::record_parse_failure_silent(
+            &cmd_label,
+            "All parsing tiers failed",
+            !shown.trim().is_empty(),
+        );
+        timer.track_passthrough(&cmd_label, &tracking::passthrough_label(&cmd_label));
+    } else {
+        timer.track(
+            cmd_label.as_str(),
+            format!("rtk {} run", framework).as_str(),
+            &raw,
+            &shown,
+        );
+    }
+
+    if !result.success() {
+        return Ok(result.exit_code);
+    }
+    Ok(0)
+}
+
+struct FormattedTestOutput {
+    text: String,
+    truncated: bool,
+    is_parse_failure: bool,
+}
+
+impl FormattedTestOutput {
+    fn new(text: String) -> Self {
+        Self {
+            text,
+            truncated: false,
+            is_parse_failure: false,
+        }
+    }
+
+    fn truncated(text: String) -> Self {
+        Self {
+            text,
+            truncated: true,
+            is_parse_failure: false,
+        }
+    }
+
+    /// Marks this output as originating from a genuine Tier-3 parse failure
+    /// (all parsing tiers failed), as opposed to an explicit user-requested
+    /// passthrough (e.g. `--reporter=verbose`) which is not a failure.
+    fn parse_failure(mut self) -> Self {
+        self.is_parse_failure = true;
+        self
+    }
+}
+
+fn read_report(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let report = String::from_utf8_lossy(&bytes);
+    (!report.trim().is_empty()).then(|| report.into_owned())
+}
+
+fn report_named_in(stdout: &str) -> (Cow<'_, str>, Option<String>) {
+    const NOTICE: &str = "JSON report written to ";
+    let Some(notice) = stdout
+        .lines()
+        .rev()
+        .map(|line| line.trim_end_matches('\r'))
+        .find(|line| line.starts_with(NOTICE))
+    else {
+        return (Cow::Borrowed(stdout), None);
+    };
+    let report = read_report(Path::new(&notice[NOTICE.len()..]))
+        .filter(|report| serde_json::from_str::<VitestJsonOutput>(report).is_ok());
+    let Some(report) = report else {
+        return (Cow::Borrowed(stdout), None);
+    };
+    let stdout = stdout
+        .split_inclusive('\n')
+        .filter(|line| line.trim_end_matches(['\r', '\n']) != notice)
+        .collect();
+    (Cow::Owned(stdout), Some(report))
+}
+
+fn coverage_report(stdout: &str, stderr: &str) -> Option<String> {
+    let stdout = strip_ansi(stdout);
+    let stderr = strip_ansi(stderr);
+    let table = stdout
+        .rfind("% Coverage report from ")
+        .map(|start| {
+            stdout[start..]
+                .lines()
+                .take_while(|line| !line.trim_start().starts_with('{'))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let threshold_errors = stderr
+        .lines()
+        .filter(|line| line.starts_with("ERROR: Coverage for "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let report = [table.trim(), threshold_errors.trim()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (!report.is_empty()).then_some(report)
+}
+
+fn raw_output(stdout: &str, stderr: &str, report: Option<&str>) -> String {
     let combined = format!("{}{}", stdout, stderr);
+    match report {
+        Some(report) if combined.trim().is_empty() => report.to_string(),
+        Some(report) => format!("{}\n{}", combined.trim_end(), report),
+        None => combined,
+    }
+}
 
-    // Parse output using VitestParser
-    let parse_result = VitestParser::parse(&stdout);
+fn has_explicit_vitest_reporter(args: &[String]) -> bool {
+    let tokens = arg_tokenizer::tokenize(args);
+    arg_tokenizer::before_dashdash(&tokens)
+        .iter()
+        .any(|token| token.kind == arg_tokenizer::TokenKind::Long && token.text == "reporter")
+}
+
+fn should_skip_vitest_arg(arg: &str) -> bool {
+    arg == "run" || arg.starts_with("--json") || arg.starts_with("--watch")
+}
+
+fn format_test_output(
+    framework: &str,
+    report: Option<&str>,
+    stdout: &str,
+    combined: &str,
+    passthrough_requested: bool,
+    verbose: u8,
+) -> FormattedTestOutput {
+    if passthrough_requested {
+        return format_passthrough_output(combined);
+    }
+
+    let parse_result = VitestParser::parse(report.unwrap_or(stdout));
     let mode = FormatMode::from_verbosity(verbose);
-
-    let filtered = match parse_result {
+    match parse_result {
         ParseResult::Full(data) => {
             if verbose > 0 {
-                eprintln!("vitest run (Tier 1: Full JSON parse)");
+                eprintln!("{} run (Tier 1: Full JSON parse)", framework);
             }
-            data.format(mode)
+            FormattedTestOutput::new(data.format(mode))
         }
         ParseResult::Degraded(data, warnings) => {
             if verbose > 0 {
-                emit_degradation_warning("vitest", &warnings.join(", "));
+                emit_degradation_warning(framework, &warnings.join(", "));
             }
-            data.format(mode)
+            FormattedTestOutput::new(data.format(mode))
         }
-        ParseResult::Passthrough(raw) => {
-            emit_passthrough_warning("vitest", "All parsing tiers failed");
-            raw
+        ParseResult::Passthrough(_) => {
+            emit_passthrough_warning(framework, "All parsing tiers failed");
+            // Build from the combined stdout+stderr, not stdout alone —
+            // otherwise a stderr-only failure (empty/near-empty stdout)
+            // produces no visible output at all.
+            format_passthrough_output(combined).parse_failure()
         }
+    }
+}
+
+fn format_passthrough_output(raw: &str) -> FormattedTestOutput {
+    let max_chars = crate::core::config::limits().passthrough_max_chars;
+    format_passthrough_output_with_limit(raw, max_chars)
+}
+
+fn format_passthrough_output_with_limit(raw: &str, max_chars: usize) -> FormattedTestOutput {
+    let text = truncate_output(raw, max_chars);
+
+    if raw.chars().count() > max_chars {
+        FormattedTestOutput::truncated(text)
+    } else {
+        FormattedTestOutput::new(text)
+    }
+}
+
+fn render_test_output(
+    filtered: &FormattedTestOutput,
+    raw: &str,
+    tee_label: &str,
+    exit_code: i32,
+) -> String {
+    render_test_output_with_hints(
+        filtered,
+        raw,
+        tee_label,
+        exit_code,
+        crate::core::tee::force_tee_hint,
+        crate::core::tee::tee_and_hint,
+    )
+}
+
+fn render_test_output_with_hints<F, T>(
+    filtered: &FormattedTestOutput,
+    raw: &str,
+    tee_label: &str,
+    exit_code: i32,
+    force_hint: F,
+    tee_hint: T,
+) -> String
+where
+    F: FnOnce(&str, &str) -> Option<String>,
+    T: FnOnce(&str, &str, i32) -> Option<String>,
+{
+    let hint = if filtered.truncated {
+        force_hint(raw, tee_label)
+    } else {
+        tee_hint(raw, tee_label, exit_code)
     };
 
-    let exit_code = crate::core::utils::exit_code_from_output(&output, "vitest");
-    if let Some(hint) = crate::core::tee::tee_and_hint(&combined, "vitest_run", exit_code) {
-        println!("{}\n{}", filtered, hint);
-    } else {
-        println!("{}", filtered);
-    }
-
-    timer.track("vitest run", "rtk vitest run", &combined, &filtered);
-
-    if !output.status.success() {
-        return Ok(exit_code);
-    }
-    Ok(0)
+    crate::core::runner::with_hint(&filtered.text, hint.as_deref()).into_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn test_vitest_invocation_runs_vitest() {
+        let invocation = vitest_invocation(&args(&["src/a.test.ts"]));
+
+        assert_eq!(invocation.framework, "vitest");
+    }
+
+    #[test]
+    fn test_jest_invocation_runs_jest_once_with_json_output() {
+        let invocation = jest_invocation(&args(&["src/a.test.js"]));
+
+        assert_eq!(invocation.framework, "jest");
+        assert_eq!(
+            invocation.args,
+            args(&["--no-watch", "--json", "src/a.test.js"])
+        );
+        assert!(!invocation.passthrough);
+    }
+
+    #[test]
+    fn test_jest_invocation_drops_run_json_reporter_and_watch_args() {
+        let invocation = jest_invocation(&args(&[
+            "run",
+            "--json",
+            "--reporters=default",
+            "--watch",
+            "-t",
+            "adds",
+            "src/a.test.js",
+        ]));
+
+        assert_eq!(
+            invocation.args,
+            args(&["--no-watch", "--json", "-t", "adds", "src/a.test.js"])
+        );
+    }
+
+    #[test]
+    fn test_jest_invocation_keeps_run_after_first_arg() {
+        let invocation = jest_invocation(&args(&["-t", "run", "src/ok.test.js"]));
+
+        assert_eq!(
+            invocation.args,
+            args(&["--no-watch", "--json", "-t", "run", "src/ok.test.js"])
+        );
+
+        let invocation = jest_invocation(&args(&["run", "-t", "run"]));
+
+        assert_eq!(
+            invocation.args,
+            args(&["--no-watch", "--json", "-t", "run"])
+        );
+
+        // Only the raw first argument is checked, before skipped flags are removed.
+        let invocation = jest_invocation(&args(&["--watch", "run"]));
+
+        assert_eq!(invocation.args, args(&["--no-watch", "--json", "run"]));
+
+        // Only the first leading `run` is dropped, not every leading `run`.
+        let invocation = jest_invocation(&args(&["run", "run"]));
+
+        assert_eq!(invocation.args, args(&["--no-watch", "--json", "run"]));
+    }
 
     #[test]
     fn test_vitest_parser_json() {
@@ -289,8 +653,7 @@ mod tests {
             "numFailedTests": 0,
             "numPendingTests": 0,
             "testResults": [],
-            "startTime": 1000,
-            "endTime": 1450
+            "startTime": 1000
         }"#;
 
         let result = VitestParser::parse(json);
@@ -301,7 +664,7 @@ mod tests {
         assert_eq!(data.total, 13);
         assert_eq!(data.passed, 13);
         assert_eq!(data.failed, 0);
-        assert_eq!(data.duration_ms, Some(450));
+        assert_eq!(data.duration_ms, None);
     }
 
     #[test]
@@ -343,7 +706,7 @@ mod tests {
 Scope: all 6 workspace projects
  WARN  deprecated inflight@1.0.6: This module is not supported
 
-{"numTotalTests": 13, "numPassedTests": 13, "numFailedTests": 0, "numPendingTests": 0, "testResults": [], "startTime": 1000, "endTime": 1450}
+{"numTotalTests": 13, "numPassedTests": 13, "numFailedTests": 0, "numPendingTests": 0, "testResults": [], "startTime": 1000}
 "#;
         let result = VitestParser::parse(input);
         assert_eq!(result.tier(), 1, "Should succeed with Tier 1 (full parse)");
@@ -360,7 +723,7 @@ Scope: all 6 workspace projects
         let input = r#"[dotenv] Loading environment variables from .env
 [dotenv] Injected 5 variables
 
-{"numTotalTests": 5, "numPassedTests": 4, "numFailedTests": 1, "numPendingTests": 0, "testResults": [], "startTime": 2000, "endTime": 2300}
+{"numTotalTests": 5, "numPassedTests": 4, "numFailedTests": 1, "numPendingTests": 0, "testResults": [], "startTime": 2000}
 "#;
         let result = VitestParser::parse(input);
         assert_eq!(result.tier(), 1, "Should succeed with Tier 1 (full parse)");
@@ -370,13 +733,13 @@ Scope: all 6 workspace projects
         assert_eq!(data.total, 5);
         assert_eq!(data.passed, 4);
         assert_eq!(data.failed, 1);
-        assert_eq!(data.duration_ms, Some(300));
+        assert_eq!(data.duration_ms, None);
     }
 
     #[test]
     fn test_vitest_parser_with_nested_json() {
         let input = r#"prefix text
-{"numTotalTests": 2, "numPassedTests": 2, "numFailedTests": 0, "numPendingTests": 0, "testResults": [{"name": "test.js", "assertionResults": [{"fullName": "nested test", "status": "passed", "failureMessages": []}]}], "startTime": 1000, "endTime": 1100}
+{"numTotalTests": 2, "numPassedTests": 2, "numFailedTests": 0, "numPendingTests": 0, "testResults": [{"name": "test.js", "assertionResults": [{"fullName": "nested test", "status": "passed", "failureMessages": []}]}], "startTime": 1000}
 "#;
         let result = VitestParser::parse(input);
         assert_eq!(result.tier(), 1, "Should succeed with Tier 1 (full parse)");
@@ -385,5 +748,386 @@ Scope: all 6 workspace projects
         let data = result.unwrap();
         assert_eq!(data.total, 2);
         assert_eq!(data.passed, 2);
+    }
+
+    #[test]
+    fn test_vitest_effective_args_inject_json_reporter_by_default() {
+        let effective = vitest_invocation(&args(&["run", "constants.test.ts", "--watch"]));
+
+        assert!(!effective.passthrough);
+        assert_eq!(
+            effective.args,
+            args(&["run", "--reporter=json", "constants.test.ts"])
+        );
+    }
+
+    #[test]
+    fn test_raw_output_joins_report_to_what_the_command_printed() {
+        assert_eq!(raw_output("", "", Some("{}")), "{}");
+        assert_eq!(raw_output("out\n", "warn\n", Some("{}")), "out\nwarn\n{}");
+        assert_eq!(raw_output("out\n", "warn\n", None), "out\nwarn\n");
+    }
+
+    #[test]
+    fn test_read_report_keeps_a_report_that_is_not_valid_utf8() {
+        let file = tempfile::NamedTempFile::new().expect("temp file");
+        std::fs::write(file.path(), b"{\"name\": \"\xff\"}").expect("write report");
+
+        let report = read_report(file.path()).expect("report is read");
+
+        assert!(report.starts_with("{\"name\": \""), "{}", report);
+
+        std::fs::write(file.path(), b" \n").expect("write report");
+        assert_eq!(read_report(file.path()), None);
+    }
+
+    const MINIMAL_REPORT: &str = r#"{"numTotalTests": 1, "numPassedTests": 1, "numFailedTests": 0, "numPendingTests": 0, "testResults": []}"#;
+
+    #[test]
+    fn test_report_named_in_stdout_is_read_and_its_notice_dropped() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let old = dir.path().join("old.json");
+        let results = dir.path().join("results.json");
+        std::fs::write(&old, "{}").expect("write old");
+        std::fs::write(&results, MINIMAL_REPORT).expect("write report");
+        let stdout = format!(
+            "> proj test\nJSON report written to {}\nJSON report written to {}\r\n",
+            old.display(),
+            results.display()
+        );
+
+        let (rest, report) = report_named_in(&stdout);
+
+        assert_eq!(report.as_deref(), Some(MINIMAL_REPORT));
+        assert_eq!(
+            rest,
+            format!("> proj test\nJSON report written to {}\n", old.display())
+        );
+    }
+
+    #[test]
+    fn test_file_named_in_stdout_that_is_not_a_report_is_not_read() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "token=abc").expect("write file");
+        let missing = dir.path().join("missing.json");
+
+        for path in [&secret, &missing] {
+            let stdout = format!("JSON report written to {}\n", path.display());
+            let (rest, report) = report_named_in(&stdout);
+            assert_eq!(report, None);
+            assert_eq!(rest, stdout);
+        }
+        let (rest, report) = report_named_in(MINIMAL_REPORT);
+        assert_eq!(report, None);
+        assert_eq!(rest, MINIMAL_REPORT);
+    }
+
+    #[test]
+    fn test_coverage_report_keeps_vitest_table_and_threshold_errors_only() {
+        let table = " % Coverage report from v8\n----------|---------|\nFile      | % Stmts |\n----------|---------|\nAll files |      40 |\n----------|---------|";
+        let stdout = format!("{}\n{}\n", MINIMAL_REPORT, table);
+        let stderr = "some warning\nERROR: Coverage for lines (66.66%) does not meet global threshold (100%)\n";
+
+        assert_eq!(
+            coverage_report(&stdout, stderr).as_deref(),
+            Some(format!("{}\n\nERROR: Coverage for lines (66.66%) does not meet global threshold (100%)", table.trim()).as_str())
+        );
+        assert_eq!(
+            coverage_report(&format!("{}\n{}", table, MINIMAL_REPORT), "").as_deref(),
+            Some(table.trim())
+        );
+        assert_eq!(
+            coverage_report(&format!("{}{}", MINIMAL_REPORT, table), "").as_deref(),
+            Some(table.trim())
+        );
+        assert_eq!(coverage_report(MINIMAL_REPORT, "some warning\n"), None);
+    }
+
+    #[test]
+    fn test_failure_messages_drop_frames_from_dependencies() {
+        let message = "AssertionError: expected 1 to be 2\n    at /repo/tests/a.test.js:3:29\n    at file:///repo/node_modules/@vitest/runner/dist/index.js:302:11\n    at new Promise (<anonymous>)\n    at node:internal/process/task_queues:95:5\nat node_modules is mentioned in the message";
+
+        assert_eq!(
+            without_dependency_frames(message),
+            "AssertionError: expected 1 to be 2\n    at /repo/tests/a.test.js:3:29\nat node_modules is mentioned in the message"
+        );
+    }
+
+    #[test]
+    fn test_failure_message_without_dependency_frames_is_kept_as_is() {
+        let message = "TypeError: boom\n    at f (a.js:1:1)\n";
+
+        assert_eq!(without_dependency_frames(message), message);
+    }
+
+    #[test]
+    fn test_failure_thrown_inside_a_dependency_keeps_its_first_frame() {
+        let message = "TypeError: boom\n    at parse (/repo/node_modules/lib/index.js:1:1)\n    at run (/repo/node_modules/lib/run.js:2:2)";
+
+        assert_eq!(
+            without_dependency_frames(message),
+            "TypeError: boom\n    at parse (/repo/node_modules/lib/index.js:1:1)"
+        );
+    }
+
+    #[test]
+    fn test_jest_suite_that_fails_to_run_shows_its_error_without_dependency_frames() {
+        let report = r#"{"numTotalTests": 0, "numPassedTests": 0, "numFailedTests": 0, "numPendingTests": 0, "testResults": [{"name": "/repo/tests/l1.test.js", "status": "failed", "message": "  ● Test suite failed to run\n\n    Cannot find module 'missing' from 'tests/l1.test.js'\n\n      at Resolver._throwModNotFoundError (node_modules/jest-resolve/build/index.js:1031:11)\n      at Object.require (tests/l1.test.js:1:15)", "assertionResults": []}]}"#;
+
+        let filtered = format_test_output("jest", None, report, report, false, 0);
+
+        assert!(
+            filtered.text.contains("Cannot find module 'missing'"),
+            "{}",
+            filtered.text
+        );
+        assert!(
+            filtered
+                .text
+                .contains("at Object.require (tests/l1.test.js:1:15)"),
+            "{}",
+            filtered.text
+        );
+        assert!(!filtered.text.contains("node_modules"), "{}", filtered.text);
+    }
+
+    #[test]
+    fn test_vitest_reads_report_file_instead_of_stdout() {
+        let stdout = "JSON report written to /project/.vitest/json/output.json\n";
+        let report = r#"{"numTotalTests": 3, "numPassedTests": 2, "numFailedTests": 1, "numPendingTests": 0, "testResults": [{"name": "math.test.ts", "assertionResults": [{"fullName": "math adds", "status": "failed", "failureMessages": ["expected 3 to be 4"]}]}]}"#;
+
+        let filtered = format_test_output("vitest", Some(report), stdout, stdout, false, 0);
+
+        assert!(!filtered.text.contains("JSON report written"));
+        assert!(filtered.text.contains("math adds"), "{}", filtered.text);
+        assert!(
+            filtered.text.contains("expected 3 to be 4"),
+            "{}",
+            filtered.text
+        );
+    }
+
+    #[test]
+    fn test_vitest_file_that_fails_to_load_shows_its_error() {
+        let report = r#"{"numTotalTestSuites": 1, "numFailedTestSuites": 1, "numTotalTests": 0, "numPassedTests": 0, "numFailedTests": 0, "numPendingTests": 0, "success": false, "testResults": [{"assertionResults": [], "status": "failed", "message": "Cannot find module '../src/does-not-exist.js' imported from /repo/tests/a.test.js", "name": "/repo/tests/a.test.js"}]}"#;
+
+        let filtered = format_test_output("vitest", Some(report), "", report, false, 0);
+
+        assert_eq!(
+            filtered.text,
+            "PASS (0) FAIL (0)\n\n1. /repo/tests/a.test.js\n   Cannot find module '../src/does-not-exist.js' imported from /repo/tests/a.test.js"
+        );
+    }
+
+    #[test]
+    fn test_report_with_unexpected_file_fields_still_parses() {
+        let report = r#"{"numTotalTests": 1, "numPassedTests": 1, "numFailedTests": 0, "numPendingTests": 0, "testResults": [{"name": "math.test.js", "status": 1, "message": null, "assertionResults": []}, {"name": "sum.test.js", "status": "failed", "message": {"text": "boom"}, "assertionResults": []}]}"#;
+
+        let filtered = format_test_output("vitest", Some(report), "", report, false, 0);
+
+        assert_eq!(filtered.text, "PASS (1) FAIL (0)");
+    }
+
+    #[test]
+    fn test_file_message_is_not_repeated_when_its_tests_report_the_failure() {
+        let report = r#"{"numTotalTests": 1, "numPassedTests": 0, "numFailedTests": 1, "numPendingTests": 0, "testResults": [{"name": "math.test.js", "status": "failed", "message": "math adds\n\nexpected 3 to be 4", "assertionResults": [{"fullName": "math adds", "status": "failed", "failureMessages": ["expected 3 to be 4"]}]}]}"#;
+
+        let filtered = format_test_output("jest", None, report, report, false, 0);
+
+        assert_eq!(
+            filtered.text,
+            "PASS (0) FAIL (1)\n\n1. math adds\n   expected 3 to be 4"
+        );
+    }
+
+    #[test]
+    fn test_vitest_effective_args_preserve_explicit_reporter_equals() {
+        let effective = vitest_invocation(&args(&["constants.test.ts", "--reporter=verbose"]));
+
+        assert!(effective.passthrough);
+        assert_eq!(
+            effective.args,
+            args(&["run", "constants.test.ts", "--reporter=verbose"])
+        );
+    }
+
+    #[test]
+    fn test_vitest_effective_args_preserve_explicit_reporter_value() {
+        let effective = vitest_invocation(&args(&[
+            "run",
+            "constants.test.ts",
+            "--reporter",
+            "verbose",
+        ]));
+
+        assert!(effective.passthrough);
+        assert_eq!(
+            effective.args,
+            args(&["run", "constants.test.ts", "--reporter", "verbose"])
+        );
+    }
+
+    #[test]
+    fn test_vitest_reporter_after_dashdash_is_a_filter_not_a_reporter() {
+        let effective = vitest_invocation(&args(&["tests", "--", "--reporter=verbose"]));
+
+        assert!(!effective.passthrough);
+        assert_eq!(
+            effective.args,
+            args(&[
+                "run",
+                "--reporter=json",
+                "tests",
+                "--",
+                "--reporter=verbose"
+            ])
+        );
+    }
+
+    #[test]
+    fn test_vitest_reporter_after_a_flag_is_still_a_reporter() {
+        let effective = vitest_invocation(&args(&["-t", "--reporter=verbose"]));
+
+        assert!(effective.passthrough);
+        assert_eq!(effective.args, args(&["run", "-t", "--reporter=verbose"]));
+    }
+
+    #[test]
+    fn test_vitest_explicit_reporter_keeps_verbose_output() {
+        let output = r#"
+ ✓ constants/publicPaths.test.ts > public paths > keeps docs path
+ ✓ constants/publicPaths.test.ts > public paths > keeps app path
+
+ Test Files  1 passed (1)
+      Tests  2 passed (2)
+   Duration  450ms
+"#;
+
+        let filtered = format_test_output("vitest", None, output, output, true, 0);
+
+        assert!(filtered.text.contains("keeps docs path"));
+        assert!(filtered.text.contains("keeps app path"));
+        assert!(filtered.text.contains("Tests  2 passed"));
+        assert!(!filtered.truncated);
+    }
+
+    #[test]
+    fn test_vitest_explicit_reporter_truncated_output_adds_recovery_hint() {
+        let output = format!(
+            "{}\n Test Files  1 passed (1)\n      Tests  80 passed (80)\n",
+            " ✓ constants/publicPaths.test.ts > public paths > keeps verbose case\n".repeat(80)
+        );
+
+        let filtered = format_passthrough_output_with_limit(&output, 200);
+        let rendered = render_test_output_with_hints(
+            &filtered,
+            &output,
+            "vitest_run",
+            0,
+            |raw, label| {
+                assert_eq!(raw, output);
+                assert_eq!(label, "vitest_run");
+                Some("[full output: /tmp/vitest_run.log]".to_string())
+            },
+            |_, _, _| Some("[full output: wrong-path.log]".to_string()),
+        );
+
+        assert!(filtered.truncated);
+        assert!(rendered.contains("[RTK:PASSTHROUGH] Output truncated"));
+        assert!(rendered.contains("[full output: /tmp/vitest_run.log]"));
+        assert!(!rendered.contains("wrong-path.log"));
+    }
+
+    // --- Tier 3 (Passthrough) content-loss + tracking regression tests ---
+
+    #[test]
+    fn test_genuine_parse_failure_with_stdout_marks_parse_failure_and_keeps_content() {
+        let stdout = "random output with no structure that fails all parse tiers";
+        let combined = stdout.to_string();
+
+        let filtered = format_test_output("vitest", None, stdout, &combined, false, 0);
+
+        assert!(filtered.is_parse_failure);
+        assert!(filtered.text.contains("random output with no structure"));
+    }
+
+    #[test]
+    fn test_genuine_parse_failure_empty_stdout_uses_combined_stderr() {
+        // Regression: previously format_passthrough_output(stdout) was called
+        // with an empty stdout, producing empty/near-empty output even though
+        // stderr (part of `combined`) had real failure content.
+        let stdout = "";
+        let combined = "Error: could not resolve entry module 'src/index.ts'".to_string();
+
+        let filtered = format_test_output("vitest", None, stdout, &combined, false, 0);
+
+        assert!(filtered.is_parse_failure);
+        assert!(
+            filtered
+                .text
+                .contains("Error: could not resolve entry module")
+        );
+    }
+
+    #[test]
+    fn test_explicit_passthrough_requested_is_not_a_parse_failure() {
+        let output = " ✓ some.test.ts > case\n Tests  1 passed (1)\n";
+
+        let filtered = format_test_output("vitest", None, output, output, true, 0);
+
+        assert!(!filtered.is_parse_failure);
+        assert!(filtered.text.contains("Tests  1 passed"));
+    }
+
+    #[test]
+    fn test_full_json_parse_is_not_a_parse_failure() {
+        let json = r#"{
+            "numTotalTests": 1,
+            "numPassedTests": 1,
+            "numFailedTests": 0,
+            "numPendingTests": 0,
+            "testResults": [],
+            "startTime": 1000
+        }"#;
+
+        let filtered = format_test_output("vitest", None, json, json, false, 0);
+
+        assert!(!filtered.is_parse_failure);
+    }
+
+    #[test]
+    fn test_degraded_regex_fallback_is_not_a_parse_failure() {
+        let text = r#"
+ Test Files  1 passed (1)
+      Tests  5 passed (5)
+   Duration  10ms
+        "#;
+
+        let filtered = format_test_output("vitest", None, text, text, false, 0);
+
+        assert!(!filtered.is_parse_failure);
+    }
+
+    /// The hint goes on the line after the report, reusing the report's own terminator,
+    /// and stands alone when there is no report.
+    #[test]
+    fn test_vitest_hint_joins_without_a_blank_line() {
+        let render = |text: &str| {
+            render_test_output_with_hints(
+                &FormattedTestOutput::new(text.to_string()),
+                "raw",
+                "vitest_run",
+                1,
+                |_, _| None,
+                |_, _, _| Some("[full output: vitest_run.log]".to_string()),
+            )
+        };
+
+        assert_eq!(
+            render("Tests: 1 failed\n"),
+            "Tests: 1 failed\n[full output: vitest_run.log]"
+        );
+        assert_eq!(render(""), "[full output: vitest_run.log]");
     }
 }

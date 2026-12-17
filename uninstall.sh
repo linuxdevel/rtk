@@ -60,7 +60,8 @@ remove_claude_hooks() {
 
     # Remove RTK hook entry from settings.json
     SETTINGS="$HOME/.claude/settings.json"
-    if [ -f "$SETTINGS" ] && grep -q "rtk-rewrite" "$SETTINGS"; then
+    # Legacy script hook ("rtk-rewrite.sh") or native hook ("rtk hook claude", rtk >= 1.0)
+    if [ -f "$SETTINGS" ] && grep -q -E 'rtk-rewrite|rtk hook ' "$SETTINGS"; then
         warn "RTK hook entry remains in $SETTINGS"
         warn "  Run: rtk init -g --uninstall (before removing binary) or edit manually"
         warn "  Backup available at: ${SETTINGS}.bak"
