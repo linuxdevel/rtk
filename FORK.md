@@ -12,6 +12,9 @@ fork-only changes on top. Everything else is upstream code, unchanged.
 | `.github/workflows/cd.yml`, `release.yml` | `GITHUB_TOKEN` instead of the upstream GitHub App token | The fork has no `APP_CLIENT_ID` / `APP_PRIVATE_KEY`. |
 | `.github/workflows/` | Removed `next-release.yml`, `stale.yml`, `transparency.yml`, `pr-target-check.yml` | Upstream maintainer processes (develop→master release PRs, external transparency pipeline, wrong-base labelling). The fork merges into `master` directly. |
 | `install.sh` | `REPO=linuxdevel/rtk` | Installs fork releases. |
+| `scripts/test-install.sh` | curl stub serves `linuxdevel/rtk` release URLs | Matches the `install.sh` repoint; otherwise the install e2e tests fail. |
+| `src/core/stream.rs` | `// nosemgrep: interpreter-execution` on the signal-exit test | Fork CI diffs semgrep against the old fork master, so it flags this upstream test (`sh -c "kill -TERM $$"`), which upstream CI never sees. Test-only, fixed command. |
+| `tests/guard_integration_test.rs` | `git log -5x` test compares against git's own stderr | Hardcoded git 2.51 wording failed on git 2.43. Candidate for upstreaming. |
 | `uninstall.sh` | Full removal script (hooks, binary, data, config) | `rtk init -g --uninstall` removes only the agent integration. |
 | `.gitignore` | `docs/plans/`, `docs/superpowers/` | Local planning docs. |
 

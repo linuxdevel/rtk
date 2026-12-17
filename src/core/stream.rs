@@ -954,6 +954,7 @@ pub(crate) mod tests {
     #[test]
     fn test_exec_capture_reports_signal_exit_code() {
         // `kill -TERM $$` makes the shell terminate itself by signal 15.
+        // nosemgrep: interpreter-execution -- test-only: a fixed `kill -TERM $$` to produce a signal exit
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("kill -TERM $$");
         let captured = exec_capture(&mut cmd).expect("spawn");

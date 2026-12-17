@@ -377,7 +377,7 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$out" ] || { echo "curl stub: only '-o <file>' downloads are served: $url" >&2; exit 2; }
 case "$url" in
-    "https://github.com/rtk-ai/rtk/releases/download/$RTK_VERSION/"*) ;;
+    "https://github.com/linuxdevel/rtk/releases/download/$RTK_VERSION/"*) ;;
     *) echo "curl stub: unexpected URL: $url" >&2; exit 22 ;;
 esac
 asset="$FAKE_RELEASE/${url##*/}"
