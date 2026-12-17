@@ -1,10 +1,10 @@
 #!/usr/bin/env sh
-# rtk installer - https://github.com/rtk-ai/rtk
-# Usage: curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh | sh
+# rtk installer - https://github.com/linuxdevel/rtk
+# Usage: curl -fsSL https://raw.githubusercontent.com/linuxdevel/rtk/refs/heads/master/install.sh | sh
 
 set -e
 
-REPO="rtk-ai/rtk"
+REPO="linuxdevel/rtk"
 BINARY_NAME="rtk"
 # RTK_EDITION=oss installs the Apache-2.0 edition: the same `rtk` binary built
 # without the BUSL-1.1 engine. Only the asset name changes -- the installed
