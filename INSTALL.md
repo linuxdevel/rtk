@@ -292,6 +292,16 @@ rtk init -g --uninstall
 
 **For Local Projects**: Manually remove RTK block from `./CLAUDE.md`
 
+### Full Removal Script (linuxdevel fork)
+
+`uninstall.sh` removes everything in one go: the hook integration (via
+`rtk init -g --uninstall`, with a manual fallback), the binary, and local data
+and config (`~/.local/share/rtk`, `~/.config/rtk`).
+
+```bash
+./uninstall.sh
+```
+
 ### Binary Removal
 
 ```bash
