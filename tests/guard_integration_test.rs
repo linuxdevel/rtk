@@ -397,9 +397,16 @@ fn git_log_malformed_digit_run_propagates_real_git_error() {
     let (_, rtk_stderr, rtk_code) = rtk_output_in_dir(dir.path(), &["git", "log", "-5x"]);
 
     assert_eq!(rtk_code, raw.status.code());
+    // Compare against git's own message rather than a fixed string: the wording varies by git
+    // version ("not an integer" in 2.51, "not a non-negative integer" in 2.43).
+    let raw_stderr = String::from_utf8_lossy(&raw.stderr);
+    let git_error = raw_stderr
+        .lines()
+        .find(|l| l.starts_with("fatal:"))
+        .expect("real git should print a fatal error for -5x");
     assert!(
-        rtk_stderr.contains("not an integer"),
-        "rtk should surface git's own error verbatim: {rtk_stderr:?}"
+        rtk_stderr.contains(git_error),
+        "rtk should surface git's own error verbatim: {rtk_stderr:?} (git: {git_error:?})"
     );
 }
 
